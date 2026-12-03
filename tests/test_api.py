@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.main import app, settings
+import app.main as main_module
 from app.security import InMemoryRateLimiter, SecurityAuditLog
 
 
@@ -45,6 +46,16 @@ class ApiSmokeTests(unittest.TestCase):
         response = self.client.get("/api/tools")
         self.assertEqual(response.status_code, 503)
         settings.joker_api_token = "test-token"
+
+    def test_api_rate_limit_returns_429(self):
+        previous = main_module.rate_limiter
+        main_module.rate_limiter = InMemoryRateLimiter(limit=1, window_seconds=60)
+        try:
+            headers = {"Authorization": "Bearer test-token"}
+            self.assertEqual(self.client.get("/api/tools", headers=headers).status_code, 200)
+            self.assertEqual(self.client.get("/api/tools", headers=headers).status_code, 429)
+        finally:
+            main_module.rate_limiter = previous
 
     def test_predictive_health_endpoint_is_protected_and_wired(self):
         response = self.client.get("/api/predictive/health", headers={"Authorization": "Bearer test-token"})
