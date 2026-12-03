@@ -11,7 +11,6 @@ from app.config import get_settings
 from app.risk.config import GuardianConfig
 from app.risk.guardian import GuardianAngel
 from app.risk.models import RiskRequest, RiskOutcome
-from app.main import audit_log
 
 router = APIRouter(prefix="/api/predictive", tags=["JOKER Predictive Engine"])
 settings = get_settings()
@@ -115,6 +114,7 @@ def paper_order(request: PaperOrderRequest):
             metadata={"execution_mode": "paper", "token_id": request.token_id},
         )
         decision = asyncio.run(guardian.evaluate(risk_request))
+        from app.main import audit_log
         audit_log.append("guardian_decision", request.market_id, decision.decision.value,
                          {"request_id": str(decision.request_id),
                           "rules": [item.model_dump() for item in decision.rule_results]})
