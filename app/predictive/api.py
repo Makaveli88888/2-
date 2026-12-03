@@ -1,3 +1,6 @@
+import asyncio
+from decimal import Decimal, InvalidOperation
+
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from app.predictive.client import PolymarketDataClient
@@ -5,10 +8,15 @@ from app.predictive.engine import PredictiveConsensusEngine
 from app.predictive.paper import PaperTradingEngine
 from app.predictive.store import PredictiveStore
 from app.config import get_settings
+from app.risk.config import GuardianConfig
+from app.risk.guardian import GuardianAngel
+from app.risk.models import RiskRequest, RiskOutcome
+from app.main import audit_log
 
 router = APIRouter(prefix="/api/predictive", tags=["JOKER Predictive Engine"])
 settings = get_settings()
 store = PredictiveStore(settings.database_path)
+guardian = GuardianAngel(config=GuardianConfig(), whitelist=settings.allowed_guardian_markets)
 
 
 class PaperOrderRequest(BaseModel):
@@ -87,10 +95,39 @@ def scan(pages: int = Query(1, ge=1, le=10),
 def paper_order(request: PaperOrderRequest):
     client = PolymarketDataClient()
     try:
+        try:
+            limit_price = Decimal(request.limit_price)
+            size = Decimal(request.size)
+            if not limit_price.is_finite() or not size.is_finite() or limit_price <= 0 or size <= 0:
+                raise ValueError("price and size must be finite and positive")
+            notional = limit_price * size
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid paper order price or size") from exc
+
         book = client.get_order_book(request.token_id)
+        levels = book.asks if request.side == "buy" else book.bids
+        depth_usd = sum((price * level_size for price, level_size in levels), Decimal("0"))
+        # Predictive v0.1 is explicitly uncalibrated. Never invent a calibrated score.
+        risk_request = RiskRequest(
+            source="user", market_id=request.market_id, side=request.side.upper(),
+            size_usd=notional, confidence_calibrated=0.0,
+            orderbook_depth_usd=depth_usd,
+            metadata={"execution_mode": "paper", "token_id": request.token_id},
+        )
+        decision = asyncio.run(guardian.evaluate(risk_request))
+        audit_log.append("guardian_decision", request.market_id, decision.decision.value,
+                         {"request_id": str(decision.request_id),
+                          "rules": [item.model_dump() for item in decision.rule_results]})
+        if decision.decision != RiskOutcome.ALLOW:
+            raise HTTPException(status_code=403, detail={
+                "message": "Guardian Angel denied paper order; market allowlist and calibrated model confidence are required",
+                "decision": decision.model_dump(mode="json"),
+            })
         engine = PaperTradingEngine(store)
         return engine.submit_limit(market_id=request.market_id, token_id=request.token_id,
             side=request.side, limit_price=request.limit_price, size=request.size, book=book)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
