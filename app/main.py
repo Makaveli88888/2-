@@ -1,16 +1,20 @@
 import secrets
 import uuid
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.agent import JokerAgent
 from app.config import get_settings
 from app.database import MemoryStore
+from app.security import InMemoryRateLimiter, SecurityAuditLog
 
 settings = get_settings()
 store = MemoryStore(settings.database_path)
 agent = JokerAgent(store, settings.openai_api_key, settings.openai_model, settings.max_tool_rounds)
+audit_log = SecurityAuditLog(settings.database_path)
+rate_limiter = InMemoryRateLimiter(limit=settings.api_rate_limit_per_min)
 app = FastAPI(title="JokerGodAl API", version="0.1.0",
               description="A safe, extensible multi-agent assistant foundation.")
 app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
@@ -20,10 +24,26 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
 
 def authorize(authorization: str | None = Header(default=None)):
     if not settings.joker_api_token:
-        return
+        if settings.allow_insecure_dev:
+            audit_log.append("auth", "api", "ALLOW_DEV_BYPASS", {"reason": "explicit insecure development mode"})
+            return
+        audit_log.append("auth", "api", "DENY", {"reason": "server token is not configured"})
+        raise HTTPException(status_code=503, detail="API authentication is not configured")
     expected = f"Bearer {settings.joker_api_token}"
     if not authorization or not secrets.compare_digest(authorization, expected):
+        audit_log.append("auth", "api", "DENY", {"reason": "missing or invalid bearer token"})
         raise HTTPException(status_code=401, detail="Unauthorized")
+    audit_log.append("auth", "api", "ALLOW")
+
+
+@app.middleware("http")
+async def security_rate_limit(request: Request, call_next):
+    if request.url.path.startswith("/api/"):
+        client_ip = request.client.host if request.client else "unknown"
+        if not rate_limiter.allow(client_ip):
+            audit_log.append("rate_limit", client_ip, "DENY", {"path": request.url.path})
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+    return await call_next(request)
 
 
 class ChatRequest(BaseModel):
@@ -40,7 +60,9 @@ class ChatResponse(BaseModel):
 def health():
     return {"status": "ok", "service": "JokerGodAl", "version": "0.1.0",
             "model_configured": bool(settings.openai_api_key),
-            "telegram_configured": bool(settings.telegram_bot_token)}
+            "telegram_configured": bool(settings.telegram_bot_token),
+            "security": {"authentication_configured": bool(settings.joker_api_token),
+                         "insecure_dev_mode": settings.allow_insecure_dev}}
 
 
 @app.get("/api/tools", dependencies=[Depends(authorize)])
