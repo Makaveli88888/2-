@@ -9,14 +9,15 @@ from app.agent import JokerAgent
 from app.config import get_settings
 from app.database import MemoryStore
 from app.security import InMemoryRateLimiter, SecurityAuditLog
+from app.ad_machine.api import router as ad_machine_router
 
 settings = get_settings()
 store = MemoryStore(settings.database_path)
 agent = JokerAgent(store, settings.openai_api_key, settings.openai_model, settings.max_tool_rounds)
 audit_log = SecurityAuditLog(settings.database_path)
 rate_limiter = InMemoryRateLimiter(limit=settings.api_rate_limit_per_min)
-app = FastAPI(title="JokerGodAl API", version="0.1.0",
-              description="A safe, extensible multi-agent assistant foundation.")
+app = FastAPI(title="JokerGodAl API", version="0.2.0",
+              description="JokerGodAl assistant and JOKER AD MACHINE foundation.")
 app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins,
                    allow_credentials=False, allow_methods=["GET", "POST", "DELETE"],
                    allow_headers=["Authorization", "Content-Type"])
@@ -58,7 +59,7 @@ class ChatResponse(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "JokerGodAl", "version": "0.1.0",
+    return {"status": "ok", "service": "JokerGodAl", "version": "0.2.0",
             "model_configured": bool(settings.openai_api_key),
             "telegram_configured": bool(settings.telegram_bot_token),
             "security": {"authentication_configured": bool(settings.joker_api_token),
@@ -96,5 +97,5 @@ def clear_conversation(conversation_id: str):
 
 
 from app.predictive.api import router as predictive_router
-
 app.include_router(predictive_router, dependencies=[Depends(authorize)])
+app.include_router(ad_machine_router, dependencies=[Depends(authorize)])
